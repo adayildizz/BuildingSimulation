@@ -41,6 +41,7 @@ public:
     std::vector<std::pair<int, int>> Flatten(float worldX, float worldZ, float brushRadius, float brushStrength);
    
     std::vector<vec3> Dig(float worldX, float worldZ, float brushRadius, float brushStrength);
+    float CreateLakeBasin(float worldX, float worldZ, float radius, float depth);
     
     void RaiseTerrain(float worldX, float worldZ, float height, float brushRadius, float brushStrength); // New function to raise terrain
     void StoreInitHeightMap(); // Store initial heightmap for raising limits
@@ -51,6 +52,8 @@ private:
     // Heightmap data
     std::vector<float> m_heightMap;
     std::vector<float> m_initHeightMap;  // Store initial heightmap for raising limits
+    std::vector<float> m_lakeFloorClampMap; // Per-vertex lower bound for water brush strokes
+    std::vector<float> m_lakeWaterLevelMap; // First water level assigned by the water brush
     TerrainType m_terrainType;
     TerrainLayerInfo m_layerInfo;
     float m_minHeight;
@@ -62,5 +65,6 @@ private:
     std::vector<std::pair<int, int>> m_lastFlattenedPoints;
 
     void CalculateMinMaxHeights(); // Helper to calculate and store min/max
+    void ApplyIslandCoastlineFalloff(); // Lower terrain edges so the ocean meets a shoreline
     void NormalizeSplatWeights(int x, int z); // Helper to normalize weights after painting
 };

@@ -19,8 +19,10 @@ endif()
 #         -DVCPKG_TARGET_TRIPLET=x64-windows
 find_package(OpenGL REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
-find_package(GLEW   CONFIG REQUIRED)
 find_package(assimp CONFIG REQUIRED)
+if(NOT APPLE)
+  find_package(GLEW CONFIG REQUIRED)
+endif()
 
 # ---- Sources ----
 # ---- Sources (auto-collect all project .cpp files) ----
@@ -33,6 +35,9 @@ file(GLOB_RECURSE PROJECT_SOURCES CONFIGURE_DEPENDS
 # list(REMOVE_ITEM PROJECT_SOURCES "${CMAKE_SOURCE_DIR}/src/Core/AudioManager.cpp")
 
 add_executable(${PROJECT_NAME} ${PROJECT_SOURCES})
+
+file(GLOB SHADER_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/*.glsl")
+target_sources(${PROJECT_NAME} PRIVATE ${SHADER_FILES})
 
 
 # Includes: OpenGL adds includes via variable; the others via targets
@@ -50,13 +55,15 @@ endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE
   OpenGL::GL
   glfw
-  GLEW::GLEW
   assimp::assimp
 )
 
+if(NOT APPLE)
+  target_link_libraries(${PROJECT_NAME} PRIVATE GLEW::GLEW)
+endif()
+
 # ---- Assets: copy NEXT TO THE EXE (handles Debug/Release) ----
 # Shaders (individual files)
-file(GLOB SHADER_FILES "${CMAKE_SOURCE_DIR}/shaders/*.glsl")
 if(SHADER_FILES)
   add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory

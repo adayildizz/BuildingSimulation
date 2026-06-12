@@ -111,37 +111,40 @@ void Camera::UpdateMovement(float deltaTime)
     // Calculate movement based on currently pressed keys
     float frameSpeed = m_speed * deltaTime * 15.0f; // Even slower movement for better control
     
-    // Forward/Backward movement (W/S)
+    // Yaw-relative movement: WASD follows the horizontal look direction, but
+    // ignores pitch so looking up/down does not move the camera vertically.
+    vec3 horizontalForward(m_target.x, 0.0f, m_target.z);
+    if (length(horizontalForward) < 0.001f) {
+        horizontalForward = vec3(0.0f, 0.0f, 1.0f);
+    } else {
+        horizontalForward = normalize(horizontalForward);
+    }
+    vec3 horizontalRight = normalize(cross(horizontalForward, vec3(0.0f, 1.0f, 0.0f)));
+
     if (m_keyStates[GLFW_KEY_W]) {
-        moveDirection += m_target * frameSpeed;
+        moveDirection += horizontalForward;
     }
     if (m_keyStates[GLFW_KEY_S]) {
-        moveDirection -= m_target * frameSpeed;
+        moveDirection -= horizontalForward;
     }
-    
-    // Strafe movement (A/D)
     if (m_keyStates[GLFW_KEY_A]) {
-        vec3 Right = cross(m_up, m_target);
-        Right = normalize(Right);
-        moveDirection += Right * frameSpeed;
+        moveDirection -= horizontalRight;
     }
     if (m_keyStates[GLFW_KEY_D]) {
-        vec3 Left = cross(m_target, m_up);
-        Left = normalize(Left);
-        moveDirection += Left * frameSpeed;
+        moveDirection += horizontalRight;
     }
     
     // Vertical movement (N/M)
     if (m_keyStates[GLFW_KEY_N]) {
-        moveDirection.y += frameSpeed;
+        moveDirection.y += 1.0f;
     }
     if (m_keyStates[GLFW_KEY_M]) {
-        moveDirection.y -= frameSpeed;
+        moveDirection.y -= 1.0f;
     }
     
     // Apply movement
     if (length(moveDirection) > 0.0f) {
-        m_pos += moveDirection;
+        m_pos += normalize(moveDirection) * frameSpeed;
     }
     
     // Rotation with arrow keys
@@ -513,6 +516,4 @@ bool Camera::RayTerrainIntersection(const vec3& rayOrigin, const vec3& rayDirect
     
     return true;
 }
-
-
 

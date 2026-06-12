@@ -7,6 +7,7 @@
 #include <iostream>
 #include <random>     // Added for std::mt19937 and std::uniform_real_distribution
 #include <algorithm>  // Added for std::min/max
+#include <limits>
 
 TerrainGrid::TerrainGrid() : BaseGrid(), m_terrainType(TerrainType::FLAT), m_minHeight(0.0f), m_maxHeight(0.0f),
     m_flattenTargetHeight(0.0f), m_isFirstFlattenClick(true)
@@ -29,12 +30,34 @@ void TerrainGrid::Init(int width, int depth, float worldScale, float textureScal
     TerrainGenerator generator(width, depth);
     m_heightMap = generator.GenerateHeightmap(terrainType, genParam1, genParam2,
                                               genIterations, genFilterFactor, genFaultDisplacementScale);
+    m_lakeFloorClampMap.assign(m_heightMap.size(), std::numeric_limits<float>::max());
+    m_lakeWaterLevelMap.assign(m_heightMap.size(), std::numeric_limits<float>::max());
     
     m_layerInfo = generator.GetLayerInfo(terrainType); // Store layer info
 
+    ApplyIslandCoastlineFalloff();
     CalculateMinMaxHeights(); // Calculate and store min/max heights from m_heightMap
 
     BaseGrid::Init(width, depth, worldScale, textureScale);
+}
+
+void TerrainGrid::ApplyIslandCoastlineFalloff()
+{
+    if (m_heightMap.empty() || m_width <= 1 || m_depth <= 1) {
+        return;
+    }
+
+    const float coastWidth = static_cast<float>(std::min(m_width, m_depth)) * 0.16f;
+    for (int z = 0; z < m_depth; ++z) {
+        for (int x = 0; x < m_width; ++x) {
+            const int distToEdge = std::min(std::min(x, z), std::min(m_width - 1 - x, m_depth - 1 - z));
+            float t = std::clamp(static_cast<float>(distToEdge) / coastWidth, 0.0f, 1.0f);
+            t = t * t * (3.0f - 2.0f * t);
+
+            const size_t index = static_cast<size_t>(z) * m_width + x;
+            m_heightMap[index] *= t;
+        }
+    }
 }
 
 void TerrainGrid::CalculateMinMaxHeights() {
@@ -293,6 +316,88 @@ std::vector<vec3> TerrainGrid::Dig(float worldX, float worldZ, float brushRadius
     UpdateMesh();
     
     return dugPoints;
+}
+
+float TerrainGrid::CreateLakeBasin(float worldX, float worldZ, float radius, float depth)
+{
+    auto smoothStep = [](float edge0, float edge1, float x) {
+        float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto hash01 = [](int x, int z) {
+        unsigned int h = static_cast<unsigned int>(x) * 374761393u + static_cast<unsigned int>(z) * 668265263u;
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        return static_cast<float>(h & 0x00ffffffu) / static_cast<float>(0x00ffffffu);
+    };
+
+    int centerX = static_cast<int>(worldX / m_worldScale);
+    int centerZ = static_cast<int>(worldZ / m_worldScale);
+    int radiusInGrid = static_cast<int>(radius / m_worldScale);
+
+    if (centerX < 0 || centerX >= m_width || centerZ < 0 || centerZ >= m_depth) {
+        return 0.0f;
+    }
+
+    const float centerHeight = GetHeight(centerX, centerZ);
+    const size_t centerIndex = static_cast<size_t>(centerZ) * m_width + centerX;
+    const bool centerAlreadyWaterBrushed = m_lakeWaterLevelMap[centerIndex] != std::numeric_limits<float>::max();
+    const float waterHeight = centerAlreadyWaterBrushed ? m_lakeWaterLevelMap[centerIndex] : centerHeight + 0.35f;
+    const float basinFloor = waterHeight - depth * 0.90f;
+    const float shoreHeight = waterHeight + 4.5f;
+    // shore extends 40% beyond basin radius
+    const float shoreRadius = radius * 1.4f;
+    const int shoreRadiusInGrid = static_cast<int>(shoreRadius / m_worldScale);
+
+    for (int z = centerZ - shoreRadiusInGrid; z <= centerZ + shoreRadiusInGrid; z++) {
+        for (int x = centerX - shoreRadiusInGrid; x <= centerX + shoreRadiusInGrid; x++) {
+            if (x < 0 || x >= m_width || z < 0 || z >= m_depth) continue;
+
+            float dx = (x - centerX) * m_worldScale;
+            float dz = (z - centerZ) * m_worldScale;
+            float distance = sqrt(dx * dx + dz * dz);
+            if (distance > shoreRadius) continue;
+
+            // t=0 at center, t=1 at shoreRadius edge; basin fills inner 71% (= radius/shoreRadius)
+            float t = distance / shoreRadius;
+            float tBasin = distance / radius; // normalized within basin only
+            float inner = 1.0f - smoothStep(0.0f, 0.72f, std::min(tBasin, 1.0f));
+            size_t index = static_cast<size_t>(z) * m_width + x;
+
+            float targetHeight = basinFloor + (shoreHeight - basinFloor) * smoothStep(0.0f, 0.95f, t);
+            float blend = 1.0f - smoothStep(0.92f, 1.0f, t);
+            if (blend > 0.0f) {
+                if (distance <= radius && m_lakeFloorClampMap[index] == std::numeric_limits<float>::max()) {
+                    m_lakeFloorClampMap[index] = targetHeight;
+                    m_lakeWaterLevelMap[index] = waterHeight;
+                }
+                const float clampedTarget = (m_lakeFloorClampMap[index] != std::numeric_limits<float>::max())
+                    ? std::max(targetHeight, m_lakeFloorClampMap[index]) : targetHeight;
+                // basin interior: only lower; shore ring: raise freely
+                float blendedTarget = (distance > radius * 0.55f)
+                    ? clampedTarget
+                    : std::min(m_heightMap[index], clampedTarget);
+                m_heightMap[index] = m_heightMap[index] * (1.0f - blend) + blendedTarget * blend;
+            }
+
+            if (distance < radius * 0.70f) {
+                auto& vertex = m_gridMesh->GetVertex(static_cast<int>(index));
+                float rockAmount = 0.18f + hash01(x, z) * 0.42f;
+                float sandAmount = 1.0f - rockAmount;
+                float paintStrength = std::clamp(inner + 0.25f, 0.0f, 1.0f);
+
+                for (int layer = 0; layer < GridMesh::MAX_TEXTURE_LAYERS; ++layer) {
+                    vertex.splatWeights[layer] *= (1.0f - paintStrength);
+                }
+                vertex.splatWeights[0] += sandAmount * paintStrength;
+                vertex.splatWeights[3] += rockAmount * paintStrength;
+                NormalizeSplatWeights(x, z);
+            }
+        }
+    }
+
+    CalculateMinMaxHeights();
+    UpdateMesh();
+    return waterHeight;
 }
 
 void TerrainGrid::ResetFlatteningState()

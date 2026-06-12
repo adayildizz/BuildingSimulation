@@ -13,9 +13,10 @@ Window::Window(int width, int height, const std::string& title)
         exit(EXIT_FAILURE);
     }
     
-    // Configure GLFW
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
+    // Configure GLFW. The project shaders use GLSL 410, so request the
+    // matching core profile where it is available.
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
     glfwWindowHint(GLFW_RESIZABLE, GL_TRUE);
@@ -32,11 +33,13 @@ Window::Window(int width, int height, const std::string& title)
     glfwMakeContextCurrent(m_window);
     glfwGetFramebufferSize(m_window, &m_width, &m_height);
 
+#ifndef __APPLE__
     glewExperimental = GL_TRUE;
     if (glewInit() != GLEW_OK) {
         std::cerr << "GLEW initialization failed!" << std::endl;
         exit(EXIT_FAILURE);
     }
+#endif
 
     
     // Set callbacks

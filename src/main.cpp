@@ -16,6 +16,8 @@
 #include "UI/UIButton.h"
 #include "UI/UIDropdownMenu.h"
 #include "Core/ObjectConfig.h"
+#include "Water/WaterManager.h"
+#include "Core/CloudManager.h"
 
 #include <iostream>
 #include <memory>
@@ -24,6 +26,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <cmath>
+#include <algorithm>
+#include <limits>
  
 //global mouse pos
 double mouseX = 0.0f;
@@ -90,6 +94,8 @@ public:
         InitMaterial();
         InitShader(); // This will now load both shaders
         InitGrid();
+        InitWater();
+        InitClouds();
         InitObjects();
         InitLight();
         InitUI(); // Initialize UI system
@@ -116,6 +122,7 @@ public:
             // Update camera movement (smooth movement)
             if (camera) {
                 camera->UpdateMovement(deltaTime);
+                ClampCameraToTerrain();
             }
 
             // Update the CelestialLightManager
@@ -170,8 +177,10 @@ public:
     {
         // --- Calculate Light Space Matrix ---
         mat4 lightSpaceMatrix;
+        vec3 activeLightDir(0.0f, 1.0f, 0.0f);
         if (m_celestialLightManager) {
             vec3 lightDir = m_celestialLightManager->GetActiveLightDirection();
+            activeLightDir = lightDir;
 
             // The dynamic ortho projection logic from the previous fix is still needed.
             float minOrthoSize = 450.0f;
@@ -271,7 +280,9 @@ public:
                 shader->setUniform("gHeight" + std::to_string(i), m_terrainTextureTransitionHeights[i]);
             }
         }
+        glDisable(GL_CULL_FACE);
         grid->Render();
+        glEnable(GL_CULL_FACE);
 
         // --- Render Objects ---
         shader->setUniform("u_isTerrain", false);
@@ -295,7 +306,26 @@ public:
         }
 
         objectManager->RenderAll(*shader);
+
+        if (m_waterManager) {
+            m_waterManager->RenderSeabed(viewProjMatrix, activeLightDir);
+        }
+
+        // --- Render Water ---
+        if (m_waterManager) {
+            m_waterManager->CaptureSceneColor(window->getWidth(), window->getHeight());
+            m_waterManager->CaptureSceneDepth(window->getWidth(), window->getHeight());
+            m_waterManager->Render(viewProjMatrix, *camera, activeLightDir, currentSkyColor,
+                                   static_cast<float>(glfwGetTime()),
+                                   window->getWidth(), window->getHeight());
+        }
         
+        // --- Render Clouds ---
+        if (m_cloudManager) {
+            m_cloudManager->Render(viewProjMatrix, *camera, activeLightDir, currentSkyColor,
+                                   static_cast<float>(glfwGetTime()));
+        }
+
         // --- Render UI ---
         if (m_uiRenderer) {
             m_uiRenderer->RenderAll();
@@ -319,6 +349,7 @@ public:
                     break;
                 case GLFW_KEY_P:
                     isTexturePainting = !isTexturePainting;
+                    isWaterPlacement = false;
                     std::cout << "Texture painting mode: " << (isTexturePainting ? "ON" : "OFF") << std::endl;
                     break;
                 case GLFW_KEY_1:
@@ -367,6 +398,7 @@ public:
                     isDigging = false;
                     isRaising = false;
                     isInPlacement = false;
+                    isWaterPlacement = false;
                     if (isFlattening) {
                         // Ensure flatten captures the first click's height in this session
                         grid->ResetFlatteningState();
@@ -374,8 +406,7 @@ public:
                     std::cout << "Flattening mode: " << (isFlattening ? "ON" : "OFF") << std::endl;
                     break;
                 case GLFW_KEY_G:
-                    std::cout << "Adding water" << std::endl;
-
+                    ToggleWaterPlacement();
                     break;
                 
                 case GLFW_KEY_R:
@@ -405,7 +436,7 @@ public:
         mouseY = (static_cast<double>(y) * WINDOW_HEIGHT) / currentHeight;
         
         // Update texture painting while dragging with timing control
-        if ((isTexturePainting || isFlattening || isDigging || isRaising) &&
+        if ((isTexturePainting || isFlattening || isDigging || isRaising || isWaterPlacement) &&
                     glfwGetMouseButton(window->getHandle(), GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
                     
             // Add timing control to prevent excessive calls
@@ -422,6 +453,8 @@ public:
                     if (isTexturePainting) {
                         grid->PaintTexture(intersectionPoint.x, intersectionPoint.z,
                                         currentTextureLayer, brushRadius, frameRateAdjustedStrength);
+                    } else if (isWaterPlacement) {
+                        DiggingLakeAt(intersectionPoint);
                     } else if (isFlattening) {
                         grid->Flatten(intersectionPoint.x, intersectionPoint.z,
                                     brushRadius, frameRateAdjustedStrength);
@@ -437,7 +470,7 @@ public:
                     lastTerrainModTime = currentTime;
                 }
             }
-        } else {
+        } else if (!isWaterPlacement) {
             camera->OnMouse(x, y);
         }
 
@@ -467,11 +500,18 @@ public:
                 // Only handle camera rotation if we're not in any terrain modification mode
                 if (!isTexturePainting && !isFlattening && !isDigging && !isRaising) {
                     camera->UpdateMousePos(x, y);
-                    camera->StartRotation();
+                    if (!isWaterPlacement) {
+                        camera->StartRotation();
+                    }
                 }
                 
                 vec3 intersectionPoint;
                 if (camera->GetTerrainIntersection(mouseX, mouseY, grid.get(), intersectionPoint)) {
+                    if (isWaterPlacement) {
+                        DiggingLakeAt(intersectionPoint);
+                        return;
+                    }
+
                     // Reset timing for initial click
                     lastTerrainModTime = glfwGetTime();
                     
@@ -530,7 +570,7 @@ private:
         std::cout << "Loading object configurations..." << std::endl;
         
         // Load object configurations from file
-        objectConfigs = loadObjectConfigs("../ObjectPaths.txt");
+        objectConfigs = loadObjectConfigs("ObjectPaths.txt");
         std::cout << "Loaded " << objectConfigs.size() << " object configurations" << std::endl;
         
         objectManager = new GameObjectManager();
@@ -636,6 +676,7 @@ private:
             std::cout << "Painting Rock terrain..." << std::endl;
             // You can add terrain modification logic here later
             isTexturePainting = true;
+            isWaterPlacement = false;
             currentTextureLayer = 3;
 
         }, "resources/icons/rock.jpg");
@@ -644,6 +685,7 @@ private:
             std::cout << "Painting Grass terrain..." << std::endl;
             // You can add terrain modification logic here later
             isTexturePainting = true;
+            isWaterPlacement = false;
             currentTextureLayer = 2;
         },"resources/icons/grass1.jpg");
         
@@ -651,12 +693,14 @@ private:
             std::cout << "Painting Dirt terrain..." << std::endl;
             // You can add terrain modification logic here later
             isTexturePainting = true;
+            isWaterPlacement = false;
             currentTextureLayer = 1;
         },"resources/icons/dirt.jpg");
         m_objectMenu2->AddMenuItem("Sand", [this]() {
             std::cout << "Painting Sand terrain..." << std::endl;
             // You can add terrain modification logic here later
             isTexturePainting = true;
+            isWaterPlacement = false;
             currentTextureLayer = 4;
         },"resources/icons/sand.jpg");
         m_objectMenu2->AddMenuItem("Dig", [this]() {
@@ -665,6 +709,7 @@ private:
             isFlattening = false;       // Disable other modes
             isRaising = false;
             isInPlacement = false;
+            isWaterPlacement = false;
             
         },"resources/icons/dig.png");
         m_objectMenu2->AddMenuItem("Raise", [this]() {
@@ -673,6 +718,7 @@ private:
                     isFlattening = false;
                     isDigging = false;
                     isInPlacement = false;
+                    isWaterPlacement = false;
                     if (isRaising) {
                         // Store initial heightmap when entering raising mode
                         grid->StoreInitHeightMap();
@@ -685,8 +731,13 @@ private:
             isDigging = false;
             isRaising = false;
             isInPlacement = false;
+            isWaterPlacement = false;
             std::cout << "Flattening mode: " << (isFlattening ? "ON" : "OFF") << std::endl;
         },"resources/icons/flatten.png");
+
+        m_objectMenu2->AddMenuItem("Water", [this]() {
+            ToggleWaterPlacement();
+        },"resources/icons/sand.jpg");
        
 
 
@@ -712,6 +763,7 @@ private:
                     isTexturePainting = false;  // Disable other modes
                     isFlattening = false;       // Disable other modes
                     isRaising = false;
+                    isWaterPlacement = false;
                     gameObject = newGameObject;
                 }
                 isTexturePainting = false;
@@ -745,7 +797,7 @@ private:
         float textureScale = 10.0f;
 
         grid = std::make_unique<TerrainGrid>();
-        TerrainGrid::TerrainType terrainType = TerrainGrid::TerrainType::VOLCANIC_CALDERA;
+        TerrainGrid::TerrainType terrainType = TerrainGrid::TerrainType::FAULT_FORMATION;
         float maxEdgeHeightForGenerator = 120.0f;
         float centralFlatRatioForGenerator = 0.25f;
 
@@ -800,6 +852,100 @@ private:
         }
     }
 
+    void InitWater()
+    {
+        m_waterManager = std::make_unique<WaterManager>();
+        if (!m_waterManager->Init()) {
+            std::cerr << "Water system could not be initialized." << std::endl;
+            m_waterManager.reset();
+            return;
+        }
+
+        m_oceanWaterHeight = m_minTerrainHeight;
+        std::cout << "Water system initialized. Press G or Terrain > Water, then click terrain to create a lake." << std::endl;
+    }
+
+    void InitClouds()
+    {
+        const float terrainWidth = static_cast<float>(GRID_SIZE - 1) * 5.0f;
+        m_cloudManager = std::make_unique<CloudManager>();
+        m_cloudManager->Init(terrainWidth, terrainWidth);
+        std::cout << "Cloud system initialized." << std::endl;
+    }
+
+    void ToggleWaterPlacement()
+    {
+        if (!isWaterPlacement) {
+            // First G: enter basin-digging mode
+            isWaterPlacement = true;
+            isTexturePainting = false;
+            isFlattening = false;
+            isDigging = false;
+            isRaising = false;
+            isInPlacement = false;
+            m_lakeStrokes.clear();
+            m_lakeMinWaterHeight = std::numeric_limits<float>::max();
+            std::cout << "Lake dig mode ON — drag to carve basin, press G again to place water." << std::endl;
+        } else {
+            // Second G: finalize — place water mesh at the minimum water level
+            isWaterPlacement = false;
+            if (!m_lakeStrokes.empty() && m_waterManager) {
+                for (const auto& stroke : m_lakeStrokes) {
+                    m_waterManager->AddLakeBrush(stroke.position, stroke.radius, m_lakeMinWaterHeight);
+                }
+                m_waterManager->RebuildLakeMeshPublic();
+                std::cout << "Lake placed at water level " << m_lakeMinWaterHeight
+                          << " (" << m_lakeStrokes.size() << " strokes)." << std::endl;
+                m_lakeStrokes.clear();
+            } else {
+                std::cout << "Lake dig mode OFF (no strokes recorded)." << std::endl;
+            }
+        }
+    }
+
+    void DiggingLakeAt(const vec3& point)
+    {
+        if (!m_waterManager || !grid) return;
+        const float radius = 52.0f;
+        const float waterHeight = grid->CreateLakeBasin(point.x, point.z, radius, 12.0f);
+        m_minTerrainHeight = grid->GetMinHeight();
+        m_maxTerrainHeight = grid->GetMaxHeight();
+        m_lakeStrokes.push_back({vec3(point.x, point.y, point.z), radius});
+        if (waterHeight < m_lakeMinWaterHeight) {
+            m_lakeMinWaterHeight = waterHeight;
+        }
+    }
+
+    void ClampCameraToTerrain()
+    {
+        if (!camera || !grid) {
+            return;
+        }
+
+        vec3 pos = camera->GetPosition();
+        const float maxX = static_cast<float>(grid->GetWidth() - 1) * grid->GetWorldScale();
+        const float maxZ = static_cast<float>(grid->GetDepth() - 1) * grid->GetWorldScale();
+        bool changed = false;
+        if (pos.x < 0.0f || pos.x > maxX || pos.z < 0.0f || pos.z > maxZ) {
+            pos.x = std::clamp(pos.x, 0.0f, maxX);
+            pos.z = std::clamp(pos.z, 0.0f, maxZ);
+            changed = true;
+        }
+        const bool overTerrain = true;
+
+        if (overTerrain) {
+            const float terrainHeight = grid->GetHeightAtWorldPos(pos.x, pos.z);
+            const float minCameraHeight = terrainHeight + 5.0f;
+            if (pos.y < minCameraHeight) {
+                pos.y = minCameraHeight;
+                changed = true;
+            }
+        }
+        if (changed) {
+            camera->SetPosition(pos);
+        }
+    }
+
     // Member variables
     std::unique_ptr<Window> window;
     std::unique_ptr<Camera> camera;
@@ -807,9 +953,11 @@ private:
     std::unique_ptr<Light> light; // The actual light object used by shaders
     std::unique_ptr<CelestialLightManager> m_celestialLightManager;
     std::unique_ptr<ShadowMap> m_shadowMap; // Shadow map member
+    std::unique_ptr<WaterManager> m_waterManager;
     bool m_isWireframe = false;
     float m_minTerrainHeight = 0.0f;
     float m_maxTerrainHeight = 1.0f;
+    float m_oceanWaterHeight = 0.0f;
 
     std::vector<std::shared_ptr<Texture>> m_terrainTextures;
     std::vector<float> m_terrainTextureTransitionHeights;
@@ -817,10 +965,17 @@ private:
     std::shared_ptr<UIDropdownMenu> m_objectMenu, m_objectMenu2;
     static const int MAX_SHADER_TEXTURE_LAYERS = 5;
 
+    std::unique_ptr<CloudManager> m_cloudManager;
+
     bool isFlattening = false;
     bool isDigging = false;
     bool isRaising = false;
     bool isInPlacement = false;
+    bool isWaterPlacement = false;
+
+    struct LakeStroke { vec3 position; float radius; };
+    std::vector<LakeStroke> m_lakeStrokes;
+    float m_lakeMinWaterHeight = std::numeric_limits<float>::max();
 };
 
 GridDemo* g_app = nullptr;
